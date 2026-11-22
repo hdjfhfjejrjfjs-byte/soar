@@ -407,6 +407,29 @@ func (c *Conn) Close() error {
 	return nil
 }
 
+// Abort closes both directions at once: what was written and has not reached the peer is
+// dropped, the peer is told to stop, and the stream's slot is free again. For a caller that
+// closes a connection nobody waits on any more (a proxy whose client went away): Close would
+// still send the whole request first, through a tunnel that carries a few dozen bytes a query.
+func (c *Conn) Abort() error {
+	st, s := c.st, c.st.s
+	s.mu.Lock()
+	if _, open := s.streams[st.id]; open && !st.reset {
+		// Not needed once both sides finished; a stream the server never saw ignores it.
+		if !(st.doneSending() && st.doneReceiving()) {
+			s.queueCtrl(ctrl{typ: frReset, id: st.id})
+		}
+		if !s.closed {
+			st.abort(net.ErrClosed)
+			s.maybeRemove(st)
+		}
+	}
+	st.kill()
+	s.mu.Unlock()
+	s.wake()
+	return nil
+}
+
 func (c *Conn) LocalAddr() net.Addr  { return c.local }
 func (c *Conn) RemoteAddr() net.Addr { return c.remote }
 

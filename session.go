@@ -75,6 +75,7 @@ type session struct {
 	peerGaps     rangeSet // server: ids below peerNext not yet opened (reordered opens)
 	nextStreamID uint64
 	rr           []uint64 // stream ids in round-robin order
+	bulkTurn     int      // data packets built since a large send last went first; see sendOrder
 	ctrlQ        []ctrl
 
 	closed   bool
@@ -143,7 +144,7 @@ func (s *session) openStream() (*stream, error) {
 	if s.closed {
 		return nil, s.closeErr
 	}
-	if len(s.streams) >= s.cfg.MaxStreams {
+	if len(s.streams) >= s.cfg.MaxStreams && !s.dropAbandoned() {
 		return nil, errors.New("soar: too many streams")
 	}
 	st := newStream(s, s.nextStreamID)
@@ -486,6 +487,121 @@ func (s *session) hasData() bool {
 	return false
 }
 
+// smallSend is the most a stream may have waiting to be sent and still go ahead of the rest: a
+// request or a TLS hello, not a transfer.
+const smallSend = 4 << 10
+
+// bulkShare gives the large sends every bulkShare-th data packet while small ones keep coming,
+// so a transfer slows down under them but never stops.
+const bulkShare = 4
+
+// sendable is how many of the stream's bytes the peer's window lets out now. Caller holds s.mu.
+func (st *stream) sendable() int {
+	n := 0
+	for _, r := range st.spending {
+		if r.lo < st.smax {
+			n += int(min(r.hi, st.smax) - r.lo)
+		}
+	}
+	return n
+}
+
+// begun reports whether any of the stream's bytes has gone out. Caller holds s.mu.
+func (st *stream) begun() bool {
+	return st.sbase > 0 || len(st.spending) == 0 || st.spending[0].lo > 0
+}
+
+// abandoned reports a client stream whose app closed its sending side before the peer sent a
+// single byte: nearly always a connection the app gave up waiting on (its request, often a TLS
+// hello, is still here), sometimes a request sent and closed in one go. Caller holds s.mu.
+func (st *stream) abandoned() bool {
+	return st.s.client && st.sfin && st.rhigh == 0 && !st.rfin && !st.reset
+}
+
+// sendOrder returns the streams with something to send, in the order the next packet serves
+// them. A packet carries very little (about 40 bytes in a 101-character name), so the order
+// decides what gets through at all:
+//
+//   - Small sends go first, each to its end: the ones already begun before the rest, the one
+//     with the least left first; then the ones not begun, the newest first. Sharing the packets
+//     round-robin made N connections that start together each N times slower, and past a
+//     handful every one of them outlived its app's timeout: nothing got through although the
+//     tunnel carried data (hiddify-app#2634). Newest first, because with more waiting than the
+//     tunnel carries, the oldest is the one whose app is about to give up: served in the order
+//     they came, each would finish just too late.
+//   - Large sends share what is left round-robin, as before, and get every bulkShare-th data
+//     packet while small sends keep coming.
+//   - Abandoned streams (see abandoned) go last, when nothing else waits.
+//
+// take says a data packet is being built, which counts towards the large sends' share. Caller
+// holds s.mu.
+func (s *session) sendOrder(take bool) []*stream {
+	var small, bulk, last []*stream
+	for _, id := range s.rr {
+		st := s.streams[id]
+		if st == nil || !st.wantsSend() {
+			continue
+		}
+		switch {
+		case st.abandoned():
+			last = append(last, st)
+		case st.sendable() <= smallSend:
+			small = append(small, st)
+		default:
+			bulk = append(bulk, st)
+		}
+	}
+	slices.SortStableFunc(small, func(a, b *stream) int {
+		switch ab, bb := a.begun(), b.begun(); {
+		case ab != bb:
+			if ab {
+				return -1
+			}
+			return 1
+		case !ab:
+			return int(b.id) - int(a.id)
+		}
+		if d := a.sendable() - b.sendable(); d != 0 {
+			return d
+		}
+		return int(a.id) - int(b.id)
+	})
+	slices.SortFunc(last, func(a, b *stream) int { return int(a.id) - int(b.id) })
+	if len(bulk) > 0 && take {
+		if s.bulkTurn++; len(small) > 0 && s.bulkTurn >= bulkShare {
+			s.bulkTurn = 0
+			return append(append(bulk, small...), last...)
+		}
+	}
+	if len(bulk) == 0 || len(small) == 0 {
+		s.bulkTurn = 0
+	}
+	return append(append(small, bulk...), last...)
+}
+
+// dropAbandoned resets the oldest abandoned stream, to make room for a new one when every
+// stream slot is taken: under more connections than the tunnel carries, the slots would fill
+// with the ones the apps already gave up, and no new connection could open. It reports whether
+// a slot was freed. Caller holds s.mu.
+func (s *session) dropAbandoned() bool {
+	var oldest *stream
+	for _, st := range s.streams {
+		if st.abandoned() && (oldest == nil || st.id < oldest.id) {
+			oldest = st
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	s.queueCtrl(ctrl{typ: frReset, id: oldest.id})
+	if s.closed { // the control queue overflowed
+		return false
+	}
+	oldest.abort(ErrClosed)
+	s.maybeRemove(oldest)
+	return true
+}
+
 // pendingBytes estimates the stream bytes waiting to be sent. Caller holds s.mu.
 func (s *session) pendingBytes() int {
 	n := 0
@@ -543,14 +659,13 @@ func (s *session) build(b []byte, budget int, now time.Time, replyTo uint64) (pn
 			p.ack = slices.Clone(rs)
 		}
 	}
-	// Stream data, round-robin across streams so one bulk transfer can't starve the rest.
-	for i := 0; i < len(s.rr) && room() > 3; i++ {
-		id := s.rr[0]
-		s.rr = append(s.rr[1:], id)
-		st := s.streams[id]
-		if st == nil || !st.wantsSend() {
-			continue
+	// Stream data, in sendOrder: the stream closest to done first.
+	for _, st := range s.sendOrder(room() > 3) {
+		if room() <= 3 {
+			break
 		}
+		id := st.id
+		before := len(p.streams)
 		for st.wantsSend() && room() > 3 {
 			if len(st.spending) == 0 {
 				// A bare FIN.
@@ -580,6 +695,13 @@ func (s *session) build(b []byte, budget int, now time.Time, replyTo uint64) (pn
 			}
 			p.streams = append(p.streams, sentRange{id: id, lo: r.lo, hi: hi, fin: fin})
 			data = true
+		}
+		// A stream that was served goes to the back of the round-robin order, which the large
+		// sends take their turns in.
+		if len(p.streams) > before {
+			if i := slices.Index(s.rr, id); i >= 0 {
+				s.rr = append(slices.Delete(s.rr, i, i+1), id)
+			}
 		}
 	}
 	for len(b)-start < minPlain {
