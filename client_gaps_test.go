@@ -101,8 +101,7 @@ func TestTailCopyRespectsMaxInflight(t *testing.T) {
 	cs := establish(c)
 	cs.mu.Lock()
 	st, _ := cs.openStream()
-	st.sbuf = append(st.sbuf, "\x03a:1GET"...)
-	st.spending.add(0, uint64(len(st.sbuf)))
+	st.appendInitial([]byte("\x03a:1GET"))
 	cs.mu.Unlock()
 	c.fillLocked(time.Now())
 	if n := len(c.pending); n != 1 {
@@ -126,8 +125,7 @@ func TestTailCopyRespectsMaxPending(t *testing.T) {
 	cs := establish(c)
 	cs.mu.Lock()
 	st, _ := cs.openStream()
-	st.sbuf = append(st.sbuf, "\x03a:1GET"...)
-	st.spending.add(0, uint64(len(st.sbuf)))
+	st.appendInitial([]byte("\x03a:1GET"))
 	cs.mu.Unlock()
 	c.fillLocked(now)
 	if n := len(c.pending); n != maxPending {
@@ -151,8 +149,7 @@ func TestDNSIDSpaceStaysBounded(t *testing.T) {
 	cs := establish(c)
 	cs.mu.Lock()
 	st, _ := cs.openStream()
-	st.sbuf = append(st.sbuf, "\x03a:1"...)
-	st.spending.add(0, uint64(len(st.sbuf)))
+	st.appendInitial([]byte("\x03a:1"))
 	cs.mu.Unlock()
 	c.paths[0].verified = true
 	c.fillLocked(now)
@@ -201,8 +198,7 @@ func TestLivenessClockRestartsWithQueriesOut(t *testing.T) {
 	cs := establish(c)
 	cs.mu.Lock()
 	st, _ := cs.openStream()
-	st.sbuf = append(st.sbuf, "\x03a:1"...)
-	st.spending.add(0, uint64(len(st.sbuf)))
+	st.appendInitial([]byte("\x03a:1"))
 	cs.mu.Unlock()
 	c.fillLocked(time.Now())
 	var q *pendingQuery
@@ -260,8 +256,8 @@ func TestPeerStreamReturnsReservedSlotOnOverflow(t *testing.T) {
 		return true
 	}
 	s.streamGone = func() { slots-- }
-	for len(s.ctrlQ) < maxCtrlQueue {
-		s.ctrlQ = append(s.ctrlQ, ctrl{typ: frOpened, id: uint64(100 + len(s.ctrlQ))})
+	for i := 0; int(s.stats().ctrl_q) < maxCtrlQueue; i++ {
+		s.pushCtrlRaw(ctrl{typ: frOpened, id: uint64(100 + i)})
 	}
 	// A new stream: acceptFn reserves a slot, then its window grant overflows the queue.
 	s.receive(0, appendStream(nil, 0, 0, []byte("x"), false, false), time.Now())

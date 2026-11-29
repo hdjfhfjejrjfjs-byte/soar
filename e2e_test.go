@@ -645,7 +645,7 @@ func TestResetAfterFinStillDialsAndStaysCounted(t *testing.T) {
 	ss := &srvSession{session: newSession(false, streamConfig{StreamWindow: 1 << 16, SendBuffer: 1 << 16, MaxStreams: 4}, nil, nil), srv: srv}
 	ss.acceptFn = func(st *stream) bool {
 		if st != nil {
-			st.serving = true
+			st.setServing(true)
 		}
 		return true
 	}
@@ -1566,10 +1566,9 @@ func TestCloseAfterDataAckedStillSendsFin(t *testing.T) {
 	now := time.Now()
 	c.mu.Lock()
 	st, _ := c.openStream()
-	st.sbuf = append(st.sbuf, "\x03a:1request"...)
-	st.spending.add(0, uint64(len(st.sbuf)))
+	st.appendInitial([]byte("\x03a:1request"))
 	pn, b, _, _ := c.build(nil, 1000, now, 0)
-	c.acked(c.sent[pn]) // the data is acknowledged; the FIN isn't sent yet
+	c.ackedPN(pn) // the data is acknowledged; the FIN isn't sent yet
 	c.mu.Unlock()
 	s.receive(pn, b, now)
 	(&Conn{st: st}).Close()
@@ -1577,7 +1576,9 @@ func TestCloseAfterDataAckedStillSendsFin(t *testing.T) {
 	pn, b, _, _ = c.build(nil, 1000, now, 0)
 	c.mu.Unlock()
 	s.receive(pn, b, now)
-	if ss := s.streams[0]; ss == nil || !ss.rfin || ss.reset {
+	if ss := s.streams[0]; ss == nil {
+		t.Fatal("the server got a RESET instead of the FIN")
+	} else if rfin, reset, _, _, _, _ := ss.debugState(); !rfin || reset {
 		t.Fatal("the server got a RESET instead of the FIN")
 	}
 }
@@ -1609,11 +1610,12 @@ func TestControlQueueOverflow(t *testing.T) {
 	}
 	s.streamGone = func() { slots-- }
 	s.receive(0, appendStream(nil, 0, 0, []byte("x"), false, false), now)
-	for len(s.ctrlQ) < maxCtrlQueue {
-		s.ctrlQ = append(s.ctrlQ, ctrl{typ: frOpened, id: uint64(100 + len(s.ctrlQ))})
+	for i := 0; int(s.stats().ctrl_q) < maxCtrlQueue; i++ {
+		s.pushCtrlRaw(ctrl{typ: frOpened, id: uint64(100 + i)})
 	}
 	st := s.streams[0]
-	st.rclosed, st.saborted, st.serving = true, true, false
+	st.setFlags(-1, -1, -1, 1, 1, 0)
+	st.setServing(false)
 	s.maybeRemove(st) // its RESET overflows the queue and ends the session
 	if !s.closed || slots != 1 {
 		t.Fatalf("closed=%v slots=%d, want closed with 1 (the other session's)", s.closed, slots)

@@ -368,11 +368,11 @@ func (s *Server) handshake(j helloJob) {
 				}
 			}
 		}
-		st.serving = true // keeps it in the session, and counted, while its dial and relay run
+		st.setServing(true) // keeps it in the session, and counted, while its dial and relay run
 		go func() {
 			ss.serveStream(st)
 			ss.mu.Lock()
-			st.serving = false
+			st.setServing(false)
 			ss.maybeRemove(st)
 			ss.mu.Unlock()
 		}()
@@ -435,7 +435,7 @@ func (ss *srvSession) onQuery(q *query, addr net.Addr, p []byte) {
 	now := time.Now()
 	ss.mu.Lock()
 	pn, plain, err := ss.open.openUp(p, func(trunc uint16) uint64 {
-		return decodePN(ss.largestRecv, ss.haveRecv, trunc)
+		return ss.decodeTruncPN(trunc)
 	})
 	if err != nil || len(plain) < 1 {
 		ss.mu.Unlock()
@@ -444,7 +444,7 @@ func (ss *srvSession) onQuery(q *query, addr net.Addr, p []byte) {
 	}
 	dbg("srv q pn=%d plain=%x", pn, plain)
 	limitClass, holdClass := int(plain[0]&0x0F), int(plain[0]>>4)
-	ss.rxData = false
+	ss.setRxData(false)
 	fresh, err := ss.receive(pn, plain[1:], now)
 	if err != nil {
 		ss.closeLocked(err)
@@ -460,7 +460,7 @@ func (ss *srvSession) onQuery(q *query, addr net.Addr, p []byte) {
 	var out []sendItem
 	if ss.abandoned.contains(pn) {
 		out = append(out, ss.emptyAnswerLocked(hq, now))
-	} else if ss.closed || hold == 0 || ss.rxData {
+	} else if ss.closed || hold == 0 || ss.rxData() {
 		out = append(out, ss.answerLocked(hq, now))
 	} else {
 		// A poll joins the queue even when there's data to send: the drain below answers the
@@ -580,8 +580,7 @@ func (ss *srvSession) answerPktLocked(hq *heldQuery, now time.Time) (sendItem, *
 // emptyAnswerLocked answers hq with a packet carrying no frames.
 func (ss *srvSession) emptyAnswerLocked(hq *heldQuery, now time.Time) sendItem {
 	hq.finish()
-	pn := ss.nextPN
-	ss.nextPN++
+	pn := ss.allocPN()
 	payload := ss.seal.sealDown(pn, hq.upPN, make([]byte, 2+minPlain))
 	return sendItem{msg: appendAnswer(make([]byte, 0, 128), hq.q, rcodeOK, payload), addr: hq.addr, qsize: hq.q.size}
 }
@@ -593,7 +592,7 @@ func (ss *srvSession) drainLocked(now time.Time) []sendItem {
 		it, pkt := ss.answerPktLocked(ss.held[0], now)
 		out = append(out, it)
 		// The queue just drained: send the tail again in another held poll.
-		if pkt != nil && len(pkt.streams) > 0 && !ss.hasData() && len(ss.held) > 0 && ss.requeue(pkt) {
+		if pkt != nil && pkt.streamCount > 0 && !ss.hasData() && len(ss.held) > 0 && ss.requeue(pkt) {
 			it, _ := ss.answerPktLocked(ss.held[0], now)
 			out = append(out, it)
 		}
@@ -642,7 +641,7 @@ func (ss *srvSession) serveStream(st *stream) {
 	// after the client's FIN is not an abort: it means "I won't read the reply", so the upload is
 	// still delivered. Either way the stream stays counted until serveStream returns.
 	ss.mu.Lock()
-	gone := st.reset || st.rclosed
+	gone := st.isGone()
 	ss.mu.Unlock()
 	if gone {
 		c.Close()
@@ -894,11 +893,8 @@ func (s *Server) sweep() {
 			s.mu.Unlock()
 			for _, ss := range sessions {
 				ss.mu.Lock()
-				for pn, p := range ss.sent {
-					if now.Sub(p.at) > s.cfg.LossTimeout {
-						dbg("srv TIMEOUT-LOSS down=%d up=%d streams=%d", pn, p.replyTo, len(p.streams))
-						ss.declareLost(pn)
-					}
+				if n := ss.declareLostBefore(now, s.cfg.LossTimeout); n > 0 {
+					dbg("srv TIMEOUT-LOSS count=%d", n)
 				}
 				idle := now.Sub(ss.lastSeen) > s.cfg.IdleTimeout || ss.closed ||
 					(!ss.used.Load() && now.Sub(ss.created) > 15*time.Second)

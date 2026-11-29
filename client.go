@@ -269,7 +269,8 @@ func (cs *clientSession) busy() bool {
 }
 
 func (cs *clientSession) busyLocked() bool {
-	return len(cs.streams) > 0 || len(cs.ctrlQ) > 0 || cs.dataInFlight()
+	st := cs.stats()
+	return st.streams > 0 || st.ctrl_q > 0 || cs.dataInFlight()
 }
 
 // retireIfIdle ends an established session that has sat idle for limit, or for
@@ -439,8 +440,7 @@ func (c *Client) DialContext(ctx context.Context, network, addr string) (net.Con
 			return nil, err
 		}
 	}
-	st.sbuf = append(append(st.sbuf, byte(len(addr))), addr...)
-	st.spending.add(0, uint64(len(st.sbuf)))
+	st.appendInitial(append([]byte{byte(len(addr))}, addr...))
 	cs.mu.Unlock()
 	c.wake()
 	return &Conn{st: st, local: c.pc.LocalAddr(), remote: tunnelAddr(addr)}, nil
@@ -511,7 +511,8 @@ func (c *Client) run() {
 			}
 			if c.sess != nil && c.sess.session != nil {
 				c.sess.mu.Lock()
-				line += fmt.Sprintf(" backlog=%d sent=%d lostQ=%d", c.sess.backlog, len(c.sess.sent), len(c.sess.lostQ))
+				st := c.sess.stats()
+				line += fmt.Sprintf(" backlog=%d sent=%d lostQ=%d", c.sess.backlog, st.sent, st.lost_q)
 				c.sess.mu.Unlock()
 			}
 			dbg("cli paths%s", line)
@@ -887,15 +888,14 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused bool) {
 	}
 	cs := q.sess
 	cs.mu.Lock()
-	cs.declareLost(q.pn)
-	cs.lostQ = append(cs.lostQ, q.pn)
+	cs.declareLostAndReport(q.pn)
 	cs.mu.Unlock()
 }
 
 // wantQueries is how many queries the session wants outstanding with nothing else to send.
 func (cs *clientSession) wantQueries() int {
 	if len(cs.streams) == 0 {
-		if len(cs.toAck) > 0 || cs.dataInFlight() {
+		if cs.stats().to_ack > 0 || cs.dataInFlight() {
 			return 1
 		}
 		return 0
@@ -1054,7 +1054,7 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 			plain = append(plain, frPadding)
 		}
 	}
-	dup := allowDup && pkt != nil && len(pkt.streams) > 0 && p.verified && !cs.hasData()
+	dup := allowDup && pkt != nil && pkt.streamCount > 0 && p.verified && !cs.hasData()
 	payload := cs.seal.sealUp(cs.sid, pn, plain)
 	cs.mu.Unlock()
 	dbg("cli send pn=%d path=%s plain=%x", pn, p.addr, plain)
@@ -1185,7 +1185,7 @@ func (c *Client) onAnswer(msg []byte) {
 	}
 	cs.mu.Lock()
 	pn, plain, err := cs.open.openDown(a.txt, q.pn, func(trunc uint16) uint64 {
-		return decodePN(cs.largestRecv, cs.haveRecv, trunc)
+		return cs.decodeTruncPN(trunc)
 	})
 	if err != nil || len(plain) < 2 {
 		cs.mu.Unlock()
@@ -1213,8 +1213,8 @@ func (c *Client) onAnswer(msg []byte) {
 	if _, err := cs.receive(pn, plain[2:], now); err != nil {
 		cs.closeLocked(err)
 	}
-	if sp := cs.sent[q.pn]; sp != nil {
-		cs.acked(sp)
+	if cs.hasSent(q.pn) {
+		cs.ackedPN(q.pn)
 	}
 	cs.mu.Unlock()
 	if late {

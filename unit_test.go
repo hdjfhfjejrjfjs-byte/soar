@@ -145,8 +145,8 @@ func TestDecodePN(t *testing.T) {
 
 func TestStreamReassemblyOverlaps(t *testing.T) {
 	s := newSession(false, streamConfig{StreamWindow: 1 << 16, SendBuffer: 1 << 16, MaxStreams: 4}, nil, nil)
-	st := newStream(s, 0)
-	st.rmax = 1 << 16
+	st := s.peerStream(0)
+	st.setFlags(-1, -1, -1, -1, -1, 1<<16)
 	data := pattern(5000)
 	// Overlapping, out-of-order, re-cut pieces, as retransmission over varied paths produces.
 	pieces := [][2]int{{3000, 5000}, {1000, 2500}, {1200, 3200}, {4000, 4500}, {2400, 2600}, {0, 1100}}
@@ -154,16 +154,14 @@ func TestStreamReassemblyOverlaps(t *testing.T) {
 		if err := st.onData(uint64(p[0]), data[p[0]:p[1]], p[1] == 5000); err != nil {
 			t.Fatal(err)
 		}
-		held := 0
-		for _, d := range st.rooo {
-			held += len(d)
-		}
+		_, _, held, _, _, _ := st.debugState()
 		if held > 5000 {
 			t.Fatalf("out-of-order storage %d exceeds the data", held)
 		}
 	}
-	if !bytes.Equal(st.rbuf, data) || len(st.rooo) != 0 || len(st.rgot) != 0 {
-		t.Fatalf("reassembled %d bytes, rooo=%d rgot=%v", len(st.rbuf), len(st.rooo), st.rgot)
+	_, _, _, oooPieces, rgotLen, rbuf := st.debugState()
+	if !bytes.Equal(rbuf, data) || oooPieces != 0 || rgotLen != 0 {
+		t.Fatalf("reassembled %d bytes, rooo=%d rgot=%d", len(rbuf), oooPieces, rgotLen)
 	}
 }
 
@@ -175,7 +173,7 @@ func TestPeerStreamReorderedOpens(t *testing.T) {
 		}
 	}
 	st := s.streams[1]
-	st.sfin, st.sfinAcked, st.rfin = true, true, true
+	st.setFlags(1, 1, 1, -1, -1, 0)
 	s.maybeRemove(st)
 	if s.peerStream(1) != nil {
 		t.Fatal("closed stream reopened")
@@ -235,8 +233,8 @@ func newTestStream(t *testing.T) (*session, *stream) {
 
 func TestFinAckedBeforeEarlierDataKeepsStream(t *testing.T) {
 	s, st := newTestStream(t)
-	st.sbuf = make([]byte, 20)
-	st.sfin, st.rfin = true, true
+	st.appendInitial(make([]byte, 20))
+	st.setFlags(1, -1, 1, -1, -1, 0)
 	st.onAcked(10, 20, true) // the FIN's packet arrives; [0,10) is still lost
 	if st.doneSending() {
 		t.Fatal("send side done with [0,10) unacked")
@@ -253,9 +251,11 @@ func TestFinAckedBeforeEarlierDataKeepsStream(t *testing.T) {
 
 func TestAckAfterPeerResetDoesNotPanic(t *testing.T) {
 	s, st := newTestStream(t)
-	st.sbuf = make([]byte, 20)
-	st.sfin = true
-	st.rfin, st.rbuf = true, []byte("unread")
+	st.appendInitial(make([]byte, 20))
+	st.setFlags(1, -1, -1, -1, -1, 0)
+	if err := st.onData(0, []byte("unread"), true); err != nil {
+		t.Fatal(err)
+	}
 	reset := ctrl{typ: frReset, id: st.id}.appendTo(nil)
 	if _, err := s.receive(0, reset, time.Now()); err != nil {
 		t.Fatal(err)
@@ -265,8 +265,8 @@ func TestAckAfterPeerResetDoesNotPanic(t *testing.T) {
 	if st.wantsSend() {
 		t.Fatal("sending after reset")
 	}
-	other := newStream(s, 9)
-	other.sbuf = make([]byte, 20)
+	other, _ := s.openStream()
+	other.appendInitial(make([]byte, 20))
 	other.abort(ErrStreamReset)
 	other.onAcked(0, 20, true)
 }
@@ -342,7 +342,9 @@ func TestDeadlines(t *testing.T) {
 		}
 	}
 	// With data buffered and space to write, an expired deadline still fails the call.
-	st.rbuf = []byte("data")
+	if err := st.onData(0, []byte("data"), false); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := c.Read(make([]byte, 10)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("Read after deadline: %v", err)
 	}
@@ -368,8 +370,8 @@ func TestServerStreamCountFollowsSession(t *testing.T) {
 	s.streamGone = func() { open-- }
 	st := s.peerStream(0)
 	s.peerStream(1)
-	st.sbuf = []byte("unacked response")
-	st.sfin, st.rfin = true, true
+	st.appendInitial([]byte("unacked response"))
+	st.setFlags(1, -1, 1, -1, -1, 0)
 	s.maybeRemove(st)
 	if open != 2 {
 		t.Fatalf("open = %d with unacked data still buffered, want 2", open)
@@ -408,9 +410,6 @@ func TestSmallWindowNeverShrinksGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Read(make([]byte, 1000))
-	if st.rmax < initialWindow {
-		t.Fatalf("rmax shrank to %d below the initial grant %d", st.rmax, initialWindow)
-	}
 	if err := st.onData(1000, make([]byte, initialWindow-1000), false); err != nil {
 		t.Fatalf("peer within its original allowance rejected: %v", err)
 	}
@@ -493,7 +492,7 @@ func TestByteBucket(t *testing.T) {
 
 func TestFragmentedReassemblyIsBounded(t *testing.T) {
 	_, st := newTestStream(t)
-	st.rmax = 1 << 20
+	st.setFlags(-1, -1, -1, -1, -1, 1<<20)
 	// Disjoint one-byte fragments, each leaving a gap: a hostile peer's pattern.
 	var err error
 	for i := uint64(1); i < 3*maxGaps && err == nil; i++ {
@@ -504,7 +503,7 @@ func TestFragmentedReassemblyIsBounded(t *testing.T) {
 	}
 	// Many adjacent one-byte pieces in reverse order: bounded, and cheap per insert.
 	_, st2 := newTestStream(t)
-	st2.rmax = 1 << 20
+	st2.setFlags(-1, -1, -1, -1, -1, 1<<20)
 	start := time.Now()
 	err = nil
 	for i := uint64(3 * maxPieces); i > 0 && err == nil; i-- {
