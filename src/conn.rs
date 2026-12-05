@@ -308,6 +308,17 @@ impl SoarStream {
         }
         self.session.session_wake.notify_one();
     }
+
+    /// Aborts both directions immediately, dropping unsent bytes and freeing the stream slot (`Conn.Abort`, `d7c81ce`).
+    pub fn abort(&mut self) {
+        self.closed_by_handle = true;
+        {
+            let mut st = self.session.state.lock();
+            let events = st.core.stream_abort(self.id);
+            self.session.dispatch_events(&mut st, &events);
+        }
+        self.session.session_wake.notify_one();
+    }
 }
 
 impl Drop for SoarStream {

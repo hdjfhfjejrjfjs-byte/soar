@@ -13,6 +13,10 @@ pub const REPLAY_WINDOW: u64 = 1 << 14;
 pub const RESET_UNREACHABLE: u64 = 1;
 pub const MAX_GAPS: usize = 1024;
 pub const MAX_PIECES: usize = 4096;
+/// Maximum waiting bytes for a stream to be prioritized as a small handshake/request (`d7c81ce`).
+pub const SMALL_SEND: usize = 4 << 10;
+/// Large transfers take priority every `BULK_SHARE`-th data packet so they never starve (`d7c81ce`).
+pub const BULK_SHARE: usize = 4;
 
 pub const ERR_NONE: u8 = 0;
 pub const ERR_STREAM_RESET: u8 = 1;
@@ -280,6 +284,27 @@ impl StreamCore {
         self.sfin && !self.sfin_sent && !self.sfin_acked && self.spending.is_empty()
     }
 
+    /// Bytes currently permitted to leave by the peer's stream flow-control window (`d7c81ce`).
+    pub fn sendable(&self) -> usize {
+        let mut n = 0usize;
+        for r in &self.spending.spans {
+            if r.lo < self.smax {
+                n += (r.hi.min(self.smax) - r.lo) as usize;
+            }
+        }
+        n
+    }
+
+    /// Reports whether any byte of this stream has already left (`d7c81ce`).
+    pub fn begun(&self) -> bool {
+        self.sbase > 0 || self.spending.is_empty() || self.spending.spans[0].lo > 0
+    }
+
+    /// Reports a client stream whose app closed its sending side before the peer sent a single byte (`d7c81ce`).
+    pub fn abandoned(&self, client: bool) -> bool {
+        client && self.sfin && self.rhigh == 0 && !self.rfin && !self.reset
+    }
+
     pub fn done_sending(&self) -> bool {
         self.reset
             || self.saborted
@@ -519,6 +544,7 @@ pub struct SessionCore {
     pub peer_gaps: RangeSet,
     pub next_stream_id: u64,
     pub rr: Vec<u64>,
+    pub bulk_turn: usize,
     pub ctrl_q: Vec<Ctrl>,
 
     pub closed: bool,
@@ -546,6 +572,7 @@ impl SessionCore {
             peer_gaps: RangeSet::new(),
             next_stream_id: 0,
             rr: Vec::new(),
+            bulk_turn: 0,
             ctrl_q: Vec::new(),
             closed: false,
             close_err_kind: ERR_NONE,
@@ -596,7 +623,7 @@ impl SessionCore {
         if self.closed {
             return Err(self.close_err_kind);
         }
-        if self.streams.len() >= self.cfg.max_streams {
+        if self.streams.len() >= self.cfg.max_streams && !self.drop_abandoned(events) {
             return Err(254); // too many streams
         }
         let id = self.next_stream_id;
@@ -1034,6 +1061,102 @@ impl SessionCore {
         n
     }
 
+    /// Resets the oldest abandoned client stream to free a slot when `max_streams` is full (`d7c81ce`).
+    pub fn drop_abandoned(&mut self, events: &mut Vec<SessionEvent>) -> bool {
+        if !self.client {
+            return false;
+        }
+        let oldest_id = self
+            .streams
+            .values()
+            .filter(|st| st.abandoned(true))
+            .map(|st| st.id)
+            .min();
+        let Some(oldest_id) = oldest_id else {
+            return false;
+        };
+        self.queue_ctrl(
+            Ctrl {
+                typ: FR_RESET,
+                id: oldest_id,
+                val: 0,
+            },
+            events,
+        );
+        if self.closed {
+            return false;
+        }
+        if let Some(st) = self.streams.get_mut(&oldest_id) {
+            st.abort(ERR_CLOSED, events);
+        }
+        self.maybe_remove(oldest_id, events);
+        true
+    }
+
+    /// Orders send-ready streams so concurrent handshakes do not starve each other (`d7c81ce`):
+    /// begun small sends (least-left first) -> unbegun small sends (newest first) ->
+    /// bulk transfers round-robin (taking first turn every `BULK_SHARE`-th data packet) ->
+    /// abandoned streams last.
+    pub fn send_order(&mut self, take: bool) -> Vec<u64> {
+        let mut small: Vec<(u64, bool, usize)> = Vec::new();
+        let mut bulk: Vec<u64> = Vec::new();
+        let mut last: Vec<u64> = Vec::new();
+        for &id in &self.rr {
+            let Some(st) = self.streams.get(&id) else {
+                continue;
+            };
+            if !st.wants_send() {
+                continue;
+            }
+            if st.abandoned(self.client) {
+                last.push(id);
+            } else {
+                let sendable = st.sendable();
+                if sendable <= SMALL_SEND {
+                    small.push((id, st.begun(), sendable));
+                } else {
+                    bulk.push(id);
+                }
+            }
+        }
+        small.sort_by(|a, b| {
+            let (aid, abegun, asend) = *a;
+            let (bid, bbegun, bsend) = *b;
+            if abegun != bbegun {
+                return if abegun {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+            if !abegun {
+                return bid.cmp(&aid);
+            }
+            asend.cmp(&bsend).then_with(|| aid.cmp(&bid))
+        });
+        last.sort_unstable();
+        let small_ids: Vec<u64> = small.into_iter().map(|(id, _, _)| id).collect();
+        if !bulk.is_empty() && take {
+            self.bulk_turn += 1;
+            if !small_ids.is_empty() && self.bulk_turn >= BULK_SHARE {
+                self.bulk_turn = 0;
+                let mut out = Vec::with_capacity(bulk.len() + small_ids.len() + last.len());
+                out.extend_from_slice(&bulk);
+                out.extend_from_slice(&small_ids);
+                out.extend_from_slice(&last);
+                return out;
+            }
+        }
+        if bulk.is_empty() || small_ids.is_empty() {
+            self.bulk_turn = 0;
+        }
+        let mut out = Vec::with_capacity(small_ids.len() + bulk.len() + last.len());
+        out.extend_from_slice(&small_ids);
+        out.extend_from_slice(&bulk);
+        out.extend_from_slice(&last);
+        out
+    }
+
     pub fn build(&mut self, prefix: &[u8], budget: usize, now_ns: i64, reply_to: u64) -> BuildResult {
         let mut b = Vec::with_capacity(prefix.len() + budget.max(MIN_PLAIN));
         b.extend_from_slice(prefix);
@@ -1101,14 +1224,13 @@ impl SessionCore {
             }
         }
 
-        // Stream data, round-robin.
-        let rr_len = self.rr.len();
-        for _ in 0..rr_len {
+        // Stream data, in `send_order`: closest-to-done small sends first (`d7c81ce`).
+        let order = self.send_order(room(&b) > 3);
+        for id in order {
             if room(&b) <= 3 {
                 break;
             }
-            let id = self.rr.remove(0);
-            self.rr.push(id);
+            let before = pkt.streams.len();
             loop {
                 if room(&b) <= 3 {
                     break;
@@ -1160,6 +1282,12 @@ impl SessionCore {
                     fin,
                 });
                 data = true;
+            }
+            if pkt.streams.len() > before
+                && let Some(i) = self.rr.iter().position(|&x| x == id)
+            {
+                self.rr.remove(i);
+                self.rr.push(id);
             }
         }
 
@@ -1370,6 +1498,39 @@ impl SessionCore {
         events
     }
 
+    /// Immediately drops unsent bytes, sends `FR_RESET` if needed, and frees the stream slot (`Conn.Abort`, `d7c81ce`).
+    pub fn stream_abort(&mut self, id: u64) -> Vec<SessionEvent> {
+        let mut events = Vec::new();
+        let need_reset_and_abort = match self.streams.get(&id) {
+            Some(st) if !st.reset => Some(!(st.done_sending() && st.done_receiving())),
+            _ => None,
+        };
+        if let Some(send_reset) = need_reset_and_abort {
+            if send_reset {
+                self.queue_ctrl(
+                    Ctrl {
+                        typ: FR_RESET,
+                        id,
+                        val: 0,
+                    },
+                    &mut events,
+                );
+            }
+            if !self.closed {
+                if let Some(st) = self.streams.get_mut(&id) {
+                    st.abort(ERR_NET_CLOSED, &mut events);
+                }
+                self.maybe_remove(id, &mut events);
+            }
+        }
+        if let Some(st) = self.streams.get_mut(&id) {
+            st.kill(&mut events);
+        } else {
+            events.push(SessionEvent::StreamKilled(id));
+        }
+        events
+    }
+
     pub fn stream_set_serving(&mut self, id: u64, serving: bool) {
         if let Some(st) = self.streams.get_mut(&id) {
             st.serving = serving;
@@ -1473,5 +1634,53 @@ mod tests {
         res2.unwrap();
         let ss = s.streams.get(&0).unwrap();
         assert!(ss.rfin && !ss.reset);
+    }
+
+    #[test]
+    fn send_order_prioritizes_small_handshakes_bulk_share_and_drops_abandoned() {
+        let cfg = StreamConfig {
+            stream_window: 1 << 16,
+            send_buffer: 1 << 16,
+            max_streams: 3,
+        };
+        let mut c = SessionCore::new(true, cfg);
+        let mut ev = Vec::new();
+
+        // Stream 0: bulk transfer (> SMALL_SEND)
+        let s0 = c.open_stream(&mut ev).unwrap();
+        c.stream_append_initial(s0, &vec![b'B'; SMALL_SEND + 500]);
+
+        // Stream 1: unbegun small send (older)
+        let s1 = c.open_stream(&mut ev).unwrap();
+        c.stream_append_initial(s1, &vec![b'1'; 300]);
+
+        // Stream 2: unbegun small send (newer -> goes ahead of s1!)
+        let s2 = c.open_stream(&mut ev).unwrap();
+        c.stream_append_initial(s2, &vec![b'2'; 300]);
+
+        // Packet 1 (narrow 60-byte DNS budget): s2 (newest unbegun small) goes first!
+        let p1 = c.build(&[], 60, 100, 0);
+        assert_eq!(c.sent.get(&p1.pn).unwrap().streams[0].id, s2);
+
+        // Packet 2 & 3: s2 is now `begun`, so s2 stays first until completed, while bulk_turn increments!
+        let p2 = c.build(&[], 60, 110, 0);
+        assert_eq!(c.sent.get(&p2.pn).unwrap().streams[0].id, s2);
+        let p3 = c.build(&[], 60, 120, 0);
+        assert_eq!(c.sent.get(&p3.pn).unwrap().streams[0].id, s2);
+
+        // Packet 4 (`BULK_SHARE == 4`): bulk stream s0 gets its guaranteed turn!
+        let p4 = c.build(&[], 60, 130, 0);
+        assert_eq!(c.sent.get(&p4.pn).unwrap().streams[0].id, s0);
+
+        // Abandon s1 (app closes before any server byte arrives), then open s3 when max_streams=3 is full:
+        // `drop_abandoned` evicts s1 so s3 succeeds!
+        c.stream_close(s1);
+        let s3 = c.open_stream(&mut ev).expect("abandoned stream must yield its slot");
+        assert_eq!(s3, 3);
+        assert!(!c.streams.contains_key(&s1));
+
+        // `stream_abort` drops unsent bytes immediately and frees the slot.
+        c.stream_abort(s3);
+        assert!(!c.streams.contains_key(&s3));
     }
 }
